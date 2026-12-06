@@ -1,0 +1,21 @@
+# Install: sudo cp deploy/tg-video-downloader.service /etc/systemd/system/
+#          (edit User= and the paths below first)
+#          sudo systemctl daemon-reload && sudo systemctl enable --now tg-video-downloader
+# Logs:    journalctl -u tg-video-downloader -f
+[Unit]
+Description=Telegram video downloader bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/tg-video-downloader
+ExecStartPre=-/opt/tg-video-downloader/.venv/bin/pip install -q -U yt-dlp gallery-dl
+ExecStart=/opt/tg-video-downloader/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+# Restart once a day so the pre-start step pulls downloader fixes.
+RuntimeMaxSec=1d
+
+[Install]
+WantedBy=multi-user.target

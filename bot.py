@@ -1,0 +1,457 @@
+"""Telegram bot: send it a TikTok / X (Twitter) / Instagram link, get the media back."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import logging
+import shutil
+import signal
+import sys
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiohttp import web
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from aiogram.utils.chat_action import ChatActionSender
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+import admin
+import config
+import db
+from downloader import DownloadFailed, cache_key, fetch, fetch_audio, find_urls, platform
+from sender import Out, Target, outs_from_cache, send_all
+
+log = logging.getLogger("bot")
+router = Router(name="user")
+
+# ---- texts ---------------------------------------------------------------
+
+START = (
+    "👋 <b>Hi!</b> Send me a link and I'll send the media back, no watermark.\n\n"
+    "Works with:\n"
+    "• <b>TikTok</b>: videos and photo slideshows\n"
+    "• <b>Instagram</b>: reels, posts and carousels\n"
+    "• <b>X / Twitter</b>: videos, GIFs and photos\n\n"
+    "Tap <b>🎵 Audio</b> under a video to get its sound as MP3.\n"
+    "You can also add me to a group; I'll answer links posted there."
+)
+
+HELP = (
+    "<b>How to use</b>\n"
+    "1. In the app, tap <i>Share → Copy link</i>.\n"
+    "2. Paste the link here.\n\n"
+    "Up to {links} links per message. Private accounts can't be downloaded.\n"
+    "Telegram limits bot uploads to {mb} MB, so longer videos may come in lower quality."
+)
+
+ERRORS = {
+    "login": "🔒 This post is private, age-restricted, or the site is asking for a login. "
+             "I can only download public posts.",
+    "notfound": "🤷 That post doesn't exist anymore, or it was deleted.",
+    "nomedia": "🖼 I couldn't find any video or photo in that post.",
+    "unsupported": "🔗 I don't recognize that link. Copy it with the app's <i>Share</i> button.",
+    "too_large": "📦 That video is too big for Telegram (over {mb} MB), even in lower quality.",
+    "error": "⚠️ Something went wrong downloading that. Please try again in a minute.",
+}
+
+
+def err_text(reason: str) -> str:
+    return ERRORS.get(reason, ERRORS["error"]).format(mb=config.MAX_FILE_MB)
+
+
+# ---- rate limiting & job slots -----------------------------------------
+
+class Limiter:
+    """Sliding window: at most `per_min` requests per user per minute."""
+
+    def __init__(self, per_min: int):
+        self.per_min = per_min
+        self.hits: dict[int, deque[float]] = defaultdict(deque)
+
+    def wait_time(self, uid: int) -> int:
+        if uid in config.ADMIN_IDS or self.per_min <= 0:
+            return 0
+        now = time.monotonic()
+        q = self.hits[uid]
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= self.per_min:
+            return int(60 - (now - q[0])) + 1
+        q.append(now)
+        return 0
+
+
+class Jobs:
+    """Global concurrency cap + one active job per user."""
+
+    def __init__(self, limit: int):
+        self.sem = asyncio.Semaphore(limit)
+        self.waiting = 0
+        self.user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    @asynccontextmanager
+    async def slot(self, uid: int, status: Message | None):
+        async with self.user_locks[uid]:
+            if self.sem.locked() and status:
+                await safe_edit(status, f"⏳ In queue ({self.waiting + 1} ahead)…")
+            self.waiting += 1
+            try:
+                await self.sem.acquire()
+            finally:
+                self.waiting -= 1
+            try:
+                if status:
+                    await safe_edit(status, "⏳ Downloading…")
+                yield
+            finally:
+                self.sem.release()
+
+
+limiter = Limiter(config.RATE_LIMIT_PER_MIN)
+jobs = Jobs(config.MAX_CONCURRENT)
+BOT_USERNAME = ""
+
+
+async def safe_edit(msg: Message, text: str) -> None:
+    try:
+        await msg.edit_text(text, disable_web_page_preview=True)
+    except TelegramBadRequest:
+        pass
+
+
+async def safe_delete(msg: Message) -> None:
+    try:
+        await msg.delete()
+    except TelegramBadRequest:
+        pass
+
+
+def make_caption(uploader: str | None, url: str) -> str:
+    parts = []
+    if uploader:
+        parts.append(f"👤 {html.escape(uploader)}")
+    parts.append(f'<a href="{html.escape(url, quote=True)}">🔗 Source</a>')
+    cap = " · ".join(parts)
+    if BOT_USERNAME:
+        cap += f"\n\n📥 @{BOT_USERNAME}"
+    return cap
+
+
+async def audio_button(url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🎵 Audio", callback_data=f"au:{await db.link_id(url)}"),
+    ]])
+
+
+# ---- handlers ------------------------------------------------------------
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    if message.from_user:
+        await db.touch_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    await message.answer(START, disable_web_page_preview=True)
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(HELP.format(links=config.MAX_LINKS_PER_MESSAGE, mb=config.MAX_FILE_MB))
+
+
+@router.message(F.text | F.caption)
+async def on_message(message: Message, bot: Bot) -> None:
+    user = message.from_user
+    if not user or user.is_bot:
+        return
+    urls = find_urls(message.text or message.caption or "")
+    private = message.chat.type == "private"
+    if not urls:
+        if private:
+            await db.touch_user(user.id, user.username, user.first_name)
+            await message.answer("Send me a TikTok, Instagram or X link 🙂  /help")
+        return
+
+    row = await db.touch_user(user.id, user.username, user.first_name)
+    if row["banned"]:
+        return
+
+    for url in urls[: config.MAX_LINKS_PER_MESSAGE]:
+        wait = limiter.wait_time(user.id)
+        if wait:
+            await message.reply(f"🐢 Slow down a little. Try again in {wait}s.")
+            return
+        try:
+            await handle_link(message, bot, url)
+        except TelegramForbiddenError:
+            await db.mark_blocked(user.id)
+            return
+
+
+async def handle_link(message: Message, bot: Bot, url: str) -> None:
+    uid = message.from_user.id
+    key = cache_key(url)
+    plat = platform(url)
+    target = Target.of(message)
+
+    # Already sent this post before: re-send by file_id, no download.
+    hit = await db.cache_get(key)
+    if hit:
+        refs, caption = hit
+        try:
+            markup = await audio_button(url) if [r["t"] for r in refs] == ["video"] else None
+            await send_all(bot, target, outs_from_cache(refs), caption, markup)
+            await db.log(uid, plat, "cached")
+            return
+        except TelegramBadRequest as e:
+            log.info("stale cache for %s (%s)", key, e.message)
+            await db.cache_drop(key)
+
+    status = await message.reply("⏳ Starting…", disable_web_page_preview=True)
+    result = None
+    try:
+        async with jobs.slot(uid, status), ChatActionSender.upload_video(
+            chat_id=message.chat.id, bot=bot, message_thread_id=target.thread_id
+        ):
+            try:
+                result = await asyncio.to_thread(
+                    fetch, url, config.DOWNLOAD_DIR, config.COOKIES_FILE, config.MAX_FILE_BYTES)
+            except DownloadFailed as e:
+                log.warning("failed %s: %s %s", url, e.reason, e.detail[:300])
+                await db.log(uid, plat, "failed")
+                await safe_edit(status, err_text(e.reason))
+                return
+            except Exception:
+                log.exception("unexpected download error for %s", url)
+                await db.log(uid, plat, "failed")
+                await safe_edit(status, err_text("error"))
+                return
+
+            await safe_edit(status, "📤 Uploading…")
+            outs = [Out.from_media(m) for m in result.items]
+            caption = make_caption(result.uploader, result.webpage_url or url)
+            if result.skipped_large:
+                caption += f"\n\n⚠️ {result.skipped_large} item(s) skipped: over {config.MAX_FILE_MB} MB."
+            single_video = len(outs) == 1 and outs[0].kind == "video"
+            markup = await audio_button(url) if single_video else None
+            try:
+                refs = await send_all(bot, target, outs, caption, markup)
+            except TelegramForbiddenError:
+                raise
+            except Exception:
+                log.exception("upload failed for %s", url)
+                await db.log(uid, plat, "failed")
+                await safe_edit(status, "⚠️ I downloaded it, but Telegram rejected the upload.")
+                return
+
+            if refs:
+                await db.cache_put(key, refs, caption)
+            await db.log(uid, plat, "ok")
+            await safe_delete(status)
+    finally:
+        if result:
+            result.cleanup()
+
+
+@router.callback_query(F.data.startswith("au:"))
+async def on_audio(cb: CallbackQuery, bot: Bot) -> None:
+    user = cb.from_user
+    row = await db.touch_user(user.id, user.username, user.first_name)
+    if row["banned"] or not cb.message:
+        await cb.answer()
+        return
+    url = await db.link_url(int(cb.data.split(":", 1)[1]))
+    if not url:
+        await cb.answer("This button has expired. Send the link again.", show_alert=True)
+        return
+    wait = limiter.wait_time(user.id)
+    if wait:
+        await cb.answer(f"Slow down a little. Try again in {wait}s.", show_alert=True)
+        return
+
+    key = "audio:" + cache_key(url)
+    target = Target(cb.message.chat.id, cb.message.message_id,
+                    cb.message.message_thread_id if cb.message.is_topic_message else None)
+    plat = platform(url)
+
+    hit = await db.cache_get(key)
+    if hit:
+        await cb.answer()
+        refs, caption = hit
+        try:
+            await send_all(bot, target, outs_from_cache(refs), caption)
+            await db.log(user.id, plat, "cached")
+            return
+        except TelegramBadRequest:
+            await db.cache_drop(key)
+    else:
+        await cb.answer("🎵 Extracting audio…")
+
+    result = None
+    try:
+        async with jobs.slot(user.id, None), ChatActionSender.upload_voice(
+            chat_id=target.chat_id, bot=bot, message_thread_id=target.thread_id
+        ):
+            try:
+                result = await asyncio.to_thread(
+                    fetch_audio, url, config.DOWNLOAD_DIR, config.COOKIES_FILE, config.MAX_FILE_BYTES)
+            except DownloadFailed as e:
+                log.warning("audio failed %s: %s", url, e.reason)
+                await db.log(user.id, plat, "failed")
+                await bot.send_message(text=err_text(e.reason), **target.kw())
+                return
+            caption = make_caption(result.uploader, result.webpage_url or url)
+            refs = await send_all(
+                bot, target, [Out.from_media(m) for m in result.items], caption,
+                audio_meta={"title": result.title or "Audio", "performer": result.uploader},
+            )
+            if refs:
+                await db.cache_put(key, refs, caption)
+            await db.log(user.id, plat, "ok")
+    except TelegramForbiddenError:
+        await db.mark_blocked(user.id)
+    except Exception:
+        log.exception("audio error for %s", url)
+    finally:
+        if result:
+            result.cleanup()
+
+
+# ---- startup -------------------------------------------------------------
+
+async def set_commands(bot: Bot) -> None:
+    user_cmds = [
+        BotCommand(command="start", description="What this bot does"),
+        BotCommand(command="help", description="How to use it"),
+    ]
+    await bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
+    admin_cmds = user_cmds + [
+        BotCommand(command="stats", description="Usage statistics"),
+        BotCommand(command="broadcast", description="Reply to a message to send it to all users"),
+        BotCommand(command="ban", description="Ban a user: /ban <id>"),
+        BotCommand(command="unban", description="Unban a user: /unban <id>"),
+    ]
+    for aid in config.ADMIN_IDS:
+        try:
+            await bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(chat_id=aid))
+        except TelegramBadRequest:
+            log.warning("admin %s hasn't started the bot yet; admin menu not set", aid)
+
+
+def webhook_secrets() -> tuple[str, str]:
+    """(url path, secret token), derived from the bot token unless set explicitly."""
+    h = hashlib.sha256(config.BOT_TOKEN.encode()).hexdigest()
+    return f"/tg/{h[:24]}", config.WEBHOOK_SECRET or h[24:56]
+
+
+async def health(_request: web.Request) -> web.Response:
+    return web.json_response({"ok": True, "queue": jobs.waiting, "bot": BOT_USERNAME})
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    if not config.BOT_TOKEN:
+        sys.exit("BOT_TOKEN is not set. Copy .env.example to .env and fill it in.")
+    if not shutil.which("ffmpeg"):
+        log.warning("ffmpeg not found on PATH: videos with separate audio won't merge")
+    if config.COOKIES_FILE and not Path(config.COOKIES_FILE).is_file():
+        log.warning("COOKIES_FILE %s does not exist; continuing without cookies",
+                    config.COOKIES_FILE)
+
+    backend = await asyncio.to_thread(db.init, config.DB_PATH, config.DATABASE_URL)
+    shutil.rmtree(config.DOWNLOAD_DIR, ignore_errors=True)  # leftovers from a crash
+    config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+    session = AiohttpSession(
+        api=TelegramAPIServer.from_base(config.BOT_API_URL, is_local=True),
+        timeout=900,
+    ) if config.BOT_API_URL else AiohttpSession(timeout=300)
+    bot = Bot(config.BOT_TOKEN, session=session,
+              default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+
+    global BOT_USERNAME
+    me = await bot.get_me()
+    BOT_USERNAME = me.username or ""
+    await set_commands(bot)
+
+    dp = Dispatcher()
+    dp.include_router(admin.router)  # first, so admin commands win
+    dp.include_router(router)
+
+    @dp.errors()
+    async def on_error(event) -> bool:
+        log.exception("unhandled error: %s", event.exception, exc_info=event.exception)
+        return True
+
+    mode = "webhook" if config.WEBHOOK_URL else "polling"
+    log.info("@%s running · %s · db=%s · max %s MB · %s parallel · cookies=%s",
+             BOT_USERNAME, mode, backend, config.MAX_FILE_MB, config.MAX_CONCURRENT,
+             "yes" if config.COOKIES_FILE else "no")
+
+    # Web server: health check for uptime pingers / PaaS, plus the webhook endpoint.
+    runner = None
+    if config.PORT or config.WEBHOOK_URL:
+        app = web.Application()
+        app.router.add_get("/", health)
+        app.router.add_get("/health", health)
+        if config.WEBHOOK_URL:
+            path, secret = webhook_secrets()
+            SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=path)
+            setup_application(app, dp, bot=bot)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", config.PORT or 8080).start()
+        log.info("http server on :%s", config.PORT or 8080)
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:  # Windows
+            pass
+
+    try:
+        if config.WEBHOOK_URL:
+            path, secret = webhook_secrets()
+            await bot.set_webhook(
+                config.WEBHOOK_URL.rstrip("/") + path, secret_token=secret,
+                allowed_updates=dp.resolve_used_update_types(), max_connections=40)
+            log.info("webhook set")
+            await stop.wait()
+            # Leave the webhook in place: Telegram's next request wakes a sleeping host.
+        else:
+            await bot.delete_webhook()
+            polling = asyncio.create_task(dp.start_polling(
+                bot, allowed_updates=dp.resolve_used_update_types(), handle_signals=False))
+            await stop.wait()
+            await dp.stop_polling()
+            await polling
+    finally:
+        if runner:
+            await runner.cleanup()
+        await bot.session.close()
+        log.info("stopped")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

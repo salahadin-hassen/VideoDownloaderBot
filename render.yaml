@@ -1,0 +1,24 @@
+# Render Blueprint: Dashboard → New → Blueprint → pick this repo.
+# Free plan: 512 MB RAM, sleeps after 15 min without traffic, disk wiped on restart.
+# Keep it awake with UptimeRobot pinging https://<your-app>.onrender.com/health every 5 min.
+services:
+  - type: web
+    name: tg-video-downloader
+    runtime: docker
+    plan: free
+    region: frankfurt          # closest Render region to East Africa / Europe
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false            # asked for when you create the Blueprint
+      - key: ADMIN_IDS
+        sync: false
+      - key: DATABASE_URL      # free Postgres from Neon or Supabase (Render's own expires in 30 days)
+        sync: false
+      - key: MAX_CONCURRENT    # 512 MB RAM: keep this low
+        value: "2"
+      - key: RATE_LIMIT_PER_MIN
+        value: "10"
+      - key: COOKIES_FILE      # add a Secret File named cookies.txt for Instagram
+        value: /etc/secrets/cookies.txt
