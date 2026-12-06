@@ -405,7 +405,7 @@ async def main() -> None:
     mode = "webhook" if config.WEBHOOK_URL else "polling"
     log.info("@%s running · %s · db=%s · max %s MB · %s parallel · cookies=%s",
              BOT_USERNAME, mode, backend, config.MAX_FILE_MB, config.MAX_CONCURRENT,
-             "yes" if config.COOKIES_FILE else "no")
+             "yes" if config.COOKIES_FILE and Path(config.COOKIES_FILE).is_file() else "no")
 
     # Web server: health check for uptime pingers / PaaS, plus the webhook endpoint.
     runner = None
