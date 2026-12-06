@@ -35,8 +35,12 @@ from aiogram.utils.chat_action import ChatActionSender
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 import admin
+import billing
 import config
 import db
+import mgram
+import monetize
+import web_admin
 from downloader import (DownloadFailed, cache_key, fetch, fetch_audio, find_urls, make_gif,
                         platform)
 from sender import Out, Target, outs_from_cache, send_all
@@ -54,6 +58,7 @@ START = (
     "• <b>X / Twitter</b>: videos, GIFs and photos\n\n"
     "Under each video: <b>🎵 Audio</b> gets the sound as MP3, "
     "<b>🎞 GIF</b> turns short clips into a GIF.\n"
+    "💎 /premium: unlimited downloads, no ads.\n"
     "You can also add me to a group; I'll answer links posted there."
 )
 
@@ -203,20 +208,40 @@ async def on_message(message: Message, bot: Bot) -> None:
     row = await db.touch_user(user.id, user.username, user.first_name)
     if row["banned"]:
         return
+    s = await billing.current()
+    if s.maintenance and user.id not in config.ADMIN_IDS:
+        await message.reply(f"🛠 {html.escape(s.maintenance)}")
+        return
+    await process_links(message, bot, urls[: config.MAX_LINKS_PER_MESSAGE])
 
-    for url in urls[: config.MAX_LINKS_PER_MESSAGE]:
+
+async def process_links(message: Message, bot: Bot, urls: list[str], gate_passed: bool = False) -> None:
+    """Free limit -> channel gate -> download -> ads, for each link in a message."""
+    user = message.from_user
+    for i, url in enumerate(urls):
         wait = limiter.wait_time(user.id)
         if wait:
             await message.reply(f"🐢 Slow down a little. Try again in {wait}s.")
             return
         try:
-            await handle_link(message, bot, url)
+            if not await billing.can_download(user.id):
+                await monetize.limit_reached(bot, message)
+                return
+            if not gate_passed and not await monetize.passes_gate(bot, message, urls[i:]):
+                return  # links are held until the user taps Check & Continue
+            if await handle_link(message, bot, url):
+                await monetize.after_download(bot, message)
         except TelegramForbiddenError:
             await db.mark_blocked(user.id)
             return
 
 
-async def handle_link(message: Message, bot: Bot, url: str) -> None:
+async def resume_after_gate(message: Message, bot: Bot, urls: list[str]) -> None:
+    await process_links(message, bot, urls, gate_passed=True)
+
+
+async def handle_link(message: Message, bot: Bot, url: str) -> bool:
+    """Download and send one link. True if the user got their media."""
     uid = message.from_user.id
     key = cache_key(url)
     plat = platform(url)
@@ -231,7 +256,7 @@ async def handle_link(message: Message, bot: Bot, url: str) -> None:
                       if [r["t"] for r in refs] == ["video"] else None)
             await send_all(bot, target, outs_from_cache(refs), caption, markup)
             await db.log(uid, plat, "cached")
-            return
+            return True
         except TelegramBadRequest as e:
             log.info("stale cache for %s (%s)", key, e.message)
             await db.cache_drop(key)
@@ -247,14 +272,14 @@ async def handle_link(message: Message, bot: Bot, url: str) -> None:
                     fetch, url, config.DOWNLOAD_DIR, config.COOKIES_FILE, config.MAX_FILE_BYTES)
             except DownloadFailed as e:
                 log.warning("failed %s: %s %s", url, e.reason, e.detail[:300])
-                await db.log(uid, plat, "failed")
+                await db.log(uid, plat, "failed", reason=e.reason)
                 await safe_edit(status, err_text(e.reason))
-                return
+                return False
             except Exception:
                 log.exception("unexpected download error for %s", url)
-                await db.log(uid, plat, "failed")
+                await db.log(uid, plat, "failed", reason="crash")
                 await safe_edit(status, err_text("error"))
-                return
+                return False
 
             await safe_edit(status, "📤 Uploading…")
             outs = [Out.from_media(m) for m in result.items]
@@ -269,14 +294,15 @@ async def handle_link(message: Message, bot: Bot, url: str) -> None:
                 raise
             except Exception:
                 log.exception("upload failed for %s", url)
-                await db.log(uid, plat, "failed")
+                await db.log(uid, plat, "failed", reason="upload")
                 await safe_edit(status, "⚠️ I downloaded it, but Telegram rejected the upload.")
-                return
+                return False
 
             if refs:
                 await db.cache_put(key, refs, caption)
             await db.log(uid, plat, "ok")
             await safe_delete(status)
+            return True
     finally:
         if result:
             result.cleanup()
@@ -311,7 +337,7 @@ async def send_cached_reply(cb: CallbackQuery, bot: Bot, target: Target, key: st
     refs, caption = hit
     try:
         await send_all(bot, target, outs_from_cache(refs), caption)
-        await db.log(cb.from_user.id, plat, "cached")
+        await db.log(cb.from_user.id, plat, "cached", kind=key.split(":", 1)[0])
         return True
     except TelegramBadRequest:
         await db.cache_drop(key)
@@ -341,7 +367,7 @@ async def on_audio(cb: CallbackQuery, bot: Bot) -> None:
                     fetch_audio, url, config.DOWNLOAD_DIR, config.COOKIES_FILE, config.MAX_FILE_BYTES)
             except DownloadFailed as e:
                 log.warning("audio failed %s: %s", url, e.reason)
-                await db.log(user.id, plat, "failed")
+                await db.log(user.id, plat, "failed", kind="audio", reason=e.reason)
                 await bot.send_message(text=err_text(e.reason), **target.kw())
                 return
             caption = make_caption(result.uploader, result.webpage_url or url)
@@ -351,7 +377,7 @@ async def on_audio(cb: CallbackQuery, bot: Bot) -> None:
             )
             if refs:
                 await db.cache_put(key, refs, caption)
-            await db.log(user.id, plat, "ok")
+            await db.log(user.id, plat, "ok", kind="audio")
     except TelegramForbiddenError:
         await db.mark_blocked(user.id)
     except Exception:
@@ -409,14 +435,14 @@ async def on_gif(cb: CallbackQuery, bot: Bot) -> None:
                 gif = await asyncio.to_thread(make_gif, src, workdir, config.GIF_MAX_SECONDS)
             except DownloadFailed as e:
                 log.warning("gif failed %s: %s %s", url, e.reason, e.detail[:200])
-                await db.log(user.id, plat, "failed")
+                await db.log(user.id, plat, "failed", kind="gif", reason=e.reason)
                 await bot.send_message(text=err_text(e.reason), **target.kw())
                 return
             caption = cb.message.html_text if cb.message.caption else make_caption(None, url)
             refs = await send_all(bot, target, [Out.from_media(gif)], caption)
             if refs:
                 await db.cache_put(key, refs, caption)
-            await db.log(user.id, plat, "ok")
+            await db.log(user.id, plat, "ok", kind="gif")
     except TelegramForbiddenError:
         await db.mark_blocked(user.id)
     except Exception:
@@ -433,10 +459,20 @@ async def set_commands(bot: Bot) -> None:
     user_cmds = [
         BotCommand(command="start", description="What this bot does"),
         BotCommand(command="help", description="How to use it"),
+        BotCommand(command="premium", description="Unlimited downloads, no ads"),
+        BotCommand(command="myid", description="Your Telegram ID"),
+        BotCommand(command="paysupport", description="Help with payments"),
+        BotCommand(command="terms", description="Terms of service"),
     ]
     await bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
     admin_cmds = user_cmds + [
-        BotCommand(command="stats", description="Usage statistics"),
+        BotCommand(command="admin", description="Admin panel"),
+        BotCommand(command="dashboard", description="Open the web dashboard"),
+        BotCommand(command="user", description="User details: /user <id>"),
+        BotCommand(command="grant", description="/grant <id> <days|lifetime>"),
+        BotCommand(command="revoke", description="Remove Premium: /revoke <id>"),
+        BotCommand(command="set", description="Change a setting: /set <name> <value>"),
+        BotCommand(command="ad", description="Preview the ad · /ad off removes it"),
         BotCommand(command="broadcast", description="Reply to a message to send it to all users"),
         BotCommand(command="ban", description="Ban a user: /ban <id>"),
         BotCommand(command="unban", description="Unban a user: /unban <id>"),
@@ -488,7 +524,9 @@ async def main() -> None:
     await set_commands(bot)
 
     dp = Dispatcher()
+    monetize.resume = resume_after_gate
     dp.include_router(admin.router)  # first, so admin commands win
+    dp.include_router(monetize.router)
     dp.include_router(router)
 
     @dp.errors()
@@ -507,6 +545,7 @@ async def main() -> None:
         app = web.Application()
         app.router.add_get("/", health)
         app.router.add_get("/health", health)
+        web_admin.setup(app, bot, jobs, BOT_USERNAME)
         if config.WEBHOOK_URL:
             path, secret = webhook_secrets()
             SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=path)
@@ -515,6 +554,15 @@ async def main() -> None:
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", config.PORT or 8080).start()
         log.info("http server on :%s", config.PORT or 8080)
+
+    async def restore_payments() -> None:
+        try:
+            added = await billing.restore(bot)
+            log.info("star transactions checked: %s missing payment(s) added", added)
+        except Exception as e:
+            log.warning("couldn't restore payments from Telegram: %s", e)
+
+    asyncio.create_task(restore_payments())
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -543,6 +591,8 @@ async def main() -> None:
     finally:
         if runner:
             await runner.cleanup()
+        if mgram.client:
+            await mgram.client.close()
         await bot.session.close()
         log.info("stopped")
 

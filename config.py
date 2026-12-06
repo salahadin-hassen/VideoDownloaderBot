@@ -52,3 +52,7 @@ PORT = _int("PORT", 0)
 
 # "🎞 GIF" button: shown under videos up to this many seconds. 0 disables it.
 GIF_MAX_SECONDS = _int("GIF_MAX_SECONDS", 60)
+
+# Public https base URL, used for web dashboard login links. Defaults to the
+# webhook URL (on Render: the service URL).
+PUBLIC_URL = (os.getenv("PUBLIC_URL", "").strip() or WEBHOOK_URL or "").rstrip("/") or None

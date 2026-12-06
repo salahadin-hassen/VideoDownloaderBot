@@ -13,7 +13,33 @@ Telegram bot: users send a TikTok, Instagram or X/Twitter link and get the media
 - A queue with "N ahead" status, and lower quality when a video would go over the size limit.
 - It works in groups and forum topics, and replies to each link in its thread.
 
+## Making money (same model as Stickerify)
+
+- **Premium with Telegram Stars:** `/premium` offers a monthly plan (100 ⭐ / 30 days) and a yearly plan (600 ⭐). Payments stack days, a refund removes exactly the days it bought, and on startup the bot replays its Star transaction history, so no payment is ever lost. Premium means unlimited downloads, no ads and no channels to join.
+- **Free daily limit:** 10 downloads a day by default. When it runs out, the user gets the Premium offer.
+- **Join-channels step:** free users must join your sponsor channels before downloading. A ✅ Check & Continue button then sends the video they were waiting for. The bot must be an admin of each channel.
+- **Sponsored message:** text, an optional picture and a button, shown after each free download. It includes a 💎 Remove ads button that opens the Premium offer.
+- **MGRAM ad network:** set `MGRAM_API_KEY` and MGRAM pays for every user who joins a sponsor channel and for each ad shown.
+- **Required commands:** `/paysupport`, `/terms` and `/myid`. Telegram requires the first two for bots that take payments.
+
+Everything above can be changed live from `/admin` → Settings or from the web dashboard, with no redeploy.
+
 ## What admins get (set `ADMIN_IDS`)
+
+**In Telegram:** `/admin` opens a panel with buttons for Stats, Users, Premium, Sales, Failures, Settings and the web dashboard. Commands: `/user`, `/grant ID 30|lifetime`, `/revoke`, `/refund CHARGE_ID`, `/ban`, `/unban`, `/set NAME VALUE`, `/ad` (send a photo with the caption `/ad text` to set a picture ad), and `/broadcast` (reply to any message, then pick everyone, free or Premium).
+
+**On the web:** `/dashboard` sends you a one-time sign-in link, valid for 10 minutes. The session lasts 7 days, and there's no password to leak. Pages:
+- **Overview:** key numbers, 30-day charts of downloads vs failures, new users and Stars, platform mix, and failure reasons.
+- **Users:** search, filters, a page per user with Premium/ban actions and direct messages, and CSV export.
+- **Payments:** every Stars payment, one-click refunds, and CSV export.
+- **Activity:** every request, with a failures-only view and an explanation of each failure reason.
+- **Settings:** every setting above, as a form.
+- **Broadcast:** HTML message, optional button, audience choice, a preview sent to you first, and live progress.
+- **System:** webhook health, queue, versions, cookies, ffmpeg, disk, and clearing the cache.
+
+The dashboard uses no JavaScript, and its security policy blocks scripts. Every form is protected against cross-site request forgery.
+
+### Older admin command reference
 
 | Command | What it does |
 |---|---|
