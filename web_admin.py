@@ -549,6 +549,7 @@ async def payments_page(request):
     rows = await db.payments(PAGE, (p - 1) * PAGE)
     total = await db.payments_count()
     s = await db.stats()
+    bal = await billing.star_balance(_bot) if _bot else None
     c = csrf_field(request)
     trs = ""
     for r in rows:
@@ -564,6 +565,8 @@ async def payments_page(request):
     body = f"""
 {flash(request)}<h1>Payments</h1>
 <p class="sub">{num(s["stars_total"])} ⭐ received · {num(s["stars_30d"])} ⭐ in 30 days · {s["payments"]} payments · {s["refunds"]} refunds</p>
+<section class="kpis"><div class="kpi"><div class="v">{num(bal) if bal is not None else "–"}</div><div class="l">Stars in the bot's balance</div><div class="x">live from Telegram</div></div></section>
+<p class="sub">{E(billing.WITHDRAW_HELP)}</p>
 <div class="toolbar"><a class="btn ghost" href="/admin/export/payments.csv">Export CSV</a></div>
 <table><tr><th>Paid</th><th>User</th><th class="r">Amount</th><th>Bought</th><th>Charge ID</th><th></th></tr>
 {trs or '<tr><td colspan="6">No payments yet. Users buy with /premium.</td></tr>'}</table>

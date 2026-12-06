@@ -152,15 +152,18 @@ async def section_premium() -> str:
     return "<b>⭐ Premium users</b>\n\n" + "\n".join(lines)
 
 
-async def section_sales() -> str:
+async def section_sales(bot: Bot | None = None) -> str:
     rows = await db.payments(limit=15)
+    bal = await billing.star_balance(bot) if bot else None
+    head = ("<b>💰 Sales</b>\n\n" + (f"Bot balance: <b>{bal:,} ⭐</b>\n" if bal is not None else "")
+            + f"<i>{E(billing.WITHDRAW_HELP)}</i>\n\n")
     if not rows:
-        return "<b>💰 Recent sales</b>\n\nNo payments yet."
+        return head + "No payments yet."
     lines = [f"{date_time(p['paid_at'])} · {p['amount']} ⭐ · "
              f"{'1 year' if p['days'] >= billing.YEAR_DAYS else str(p['days']) + ' days'} · "
              f"{name(p['user_id'], p['username'])}{' · <i>refunded</i>' if p['refunded'] else ''}"
              for p in rows]
-    return "<b>💰 Recent sales</b>\n\n" + "\n".join(lines) + "\n\nRefund: <code>/refund CHARGE_ID</code> (charge ids are on the web dashboard)."
+    return head + "<b>Recent</b>\n" + "\n".join(lines) + "\n\nRefund: <code>/refund CHARGE_ID</code> (charge ids are on the web dashboard)."
 
 
 async def section_failures() -> str:
@@ -233,6 +236,8 @@ async def on_section(cb: CallbackQuery, bot: Bot) -> None:
         return
     if section == "help":
         text = COMMANDS
+    elif section == "sales":
+        text = await section_sales(bot)
     elif section in SECTIONS:
         text = await SECTIONS[section]()
     else:

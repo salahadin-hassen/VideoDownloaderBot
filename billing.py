@@ -7,11 +7,14 @@ the database and are re-read every 30 seconds.
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from dataclasses import dataclass, field, replace
 
 import db
+
+log = logging.getLogger("billing")
 
 STARS = "XTR"
 YEAR_DAYS = 365
@@ -382,3 +385,28 @@ async def restore(bot) -> int:
     for charge_id, uid in refunded.items():
         await apply_refund(uid, charge_id)
     return added
+
+
+# ---- the bot's own Stars balance ------------------------------------------
+
+WITHDRAW_HELP = ("Stars go straight to the bot's balance; no payment account or token is needed. "
+                 "To cash out: @BotFather → /mybots → this bot → Balance → Withdraw. It pays out in "
+                 "TON through Fragment (fragment.com) and needs two-step verification on your account. "
+                 "Stars can be withdrawn 21 days after each payment, from 1,000 Stars. "
+                 "You can also spend them on Telegram Ads.")
+
+_balance: tuple[float, int | None] = (0.0, None)
+
+
+async def star_balance(bot) -> int | None:
+    """Stars the bot holds right now (refreshed at most once a minute), or None if Telegram won't say."""
+    global _balance
+    if time.time() - _balance[0] < 60:
+        return _balance[1]
+    try:
+        amount = (await bot.get_my_star_balance()).amount
+    except Exception as e:
+        log.warning("couldn't read the Stars balance: %s", e)
+        amount = None
+    _balance = (time.time(), amount)
+    return amount
