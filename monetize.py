@@ -50,8 +50,8 @@ TERMS = (
     "• Premium is a one-time payment in Telegram Stars, monthly or yearly, that unlocks unlimited "
     "downloads, removes ads and skips joining channels for the period shown at purchase. "
     "It does not renew automatically.\n"
-    "• Free users have a daily download limit, see sponsored messages, and may be asked to join "
-    "sponsor channels before a download.\n"
+    "• Free users have a daily download limit, see sponsored messages, and must stay in our "
+    "channel(s) to download.\n"
     "• Only download content you have the right to use. Respect creators and copyright.\n"
     "• The service is provided as is and may change or stop at any time. For payment issues use /paysupport."
 )
@@ -59,9 +59,14 @@ TERMS = (
 
 # ---- channel gate state (memory; after a restart users are simply checked again) --
 
-VERIFIED_FOR = 30 * 60
+# Joining is mandatory for free users: membership is checked again on every download,
+# so leaving the channel brings the gate back. A confirmed join is trusted this long.
+VERIFIED_FOR = 10 * 60
+# How often admins are reminded when the bot can't see a channel's members.
+UNCHECKABLE_ALERT_EVERY = 6 * 3600
 _pending: dict[int, tuple[Message, list[str]]] = {}
 _verified: dict[int, float] = {}
+_alerted: dict[str, float] = {}
 gate_shown = 0
 gate_passed = 0
 
@@ -70,12 +75,29 @@ def _kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+async def _alert_uncheckable(bot: Bot, chat_id: str, error: str) -> None:
+    """The gate can't be enforced for this channel: tell the admins, at most every few hours."""
+    if time.time() - _alerted.get(chat_id, 0) < UNCHECKABLE_ALERT_EVERY:
+        return
+    _alerted[chat_id] = time.time()
+    from config import ADMIN_IDS
+    text = (f"⚠️ I can't check who joined {html.escape(chat_id)} ({html.escape(error)}), so free "
+            "users are NOT being made to join it.\n\nOpen the channel → Administrators → Add Admin → "
+            "pick this bot. No permissions are needed. It starts working right away.")
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, text)
+        except TelegramAPIError:
+            pass
+
+
 async def _is_member(bot: Bot, chat_id: str, uid: int) -> bool | None:
     """True/False, or None if the bot can't check (not an admin of the channel)."""
     try:
         m = await bot.get_chat_member(chat_id, uid)
     except TelegramAPIError as e:
         log.warning("can't check membership of %s (%s): make the bot an admin there", chat_id, e)
+        await _alert_uncheckable(bot, chat_id, str(e).removeprefix("Telegram server says - "))
         return None
     if m.status in ("creator", "administrator", "member"):
         return True
