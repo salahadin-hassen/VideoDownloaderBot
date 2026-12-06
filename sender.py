@@ -80,7 +80,7 @@ async def retrying(call: Callable[[], Awaitable[T]], attempts: int = 3) -> T:
 def file_ref(msg: Message) -> dict | None:
     """What to store in the cache so this message can be re-sent by file_id."""
     if msg.video:
-        return {"t": "video", "id": msg.video.file_id}
+        return {"t": "video", "id": msg.video.file_id, "d": msg.video.duration}
     if msg.animation:
         return {"t": "anim", "id": msg.animation.file_id}
     if msg.photo:
@@ -100,7 +100,8 @@ async def _single(bot: Bot, t: Target, o: Out, caption: str | None,
             video=o.file, width=o.width, height=o.height, duration=o.duration,
             supports_streaming=True, **kw))
     if o.kind == "anim":
-        return await retrying(lambda: bot.send_animation(animation=o.file, **kw))
+        return await retrying(lambda: bot.send_animation(
+            animation=o.file, width=o.width, height=o.height, duration=o.duration, **kw))
     if o.kind == "photo":
         try:
             return await retrying(lambda: bot.send_photo(photo=o.file, **kw))

@@ -374,3 +374,45 @@ def fetch_audio(url: str, workroot: Path, cookies: str | None, max_bytes: int) -
     except BaseException:
         tmp.cleanup()
         raise
+
+
+# ---- GIF (Telegram "animation": a silent MP4) ---------------------------
+
+def _video_codec(path: Path) -> str | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    out = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+         "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, text=True, timeout=30,
+    ).stdout.strip()
+    return out or None
+
+
+def make_gif(src: Path, outdir: Path, max_seconds: int) -> Media:
+    """Turn a video into a Telegram GIF: no audio track, H.264 MP4.
+
+    H.264 input (almost everything yt-dlp gives us) is stream-copied: no
+    re-encode, instant even on a tiny CPU. Anything else is re-encoded at
+    ≤480p. Raises DownloadFailed("too_long") past max_seconds."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise DownloadFailed("error", "ffmpeg not installed")
+    width, height, duration = _probe(src)
+    if duration and duration > max_seconds + 1:
+        raise DownloadFailed("too_long", f"{duration}s")
+    out = outdir / "gif.mp4"
+    base = [ffmpeg, "-y", "-v", "error", "-i", str(src), "-map", "0:v:0", "-an",
+            "-t", str(max_seconds)]
+    copy = base + ["-c:v", "copy", "-movflags", "+faststart", str(out)]
+    encode = base + ["-vf", "scale='min(480,iw)':-2", "-c:v", "libx264", "-preset", "veryfast",
+                     "-crf", "26", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
+    attempts = [copy, encode] if _video_codec(src) == "h264" else [encode]
+    for cmd in attempts:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if r.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+            w, h, d = _probe(out)
+            return Media(out, "anim", w or width, h or height, d or duration)
+        log.info("gif attempt failed: %s", r.stderr.strip()[-300:])
+    raise DownloadFailed("error", "ffmpeg could not convert the video")

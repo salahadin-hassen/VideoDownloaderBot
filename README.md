@@ -8,6 +8,7 @@ Telegram bot: users send a TikTok, Instagram or X/Twitter link and get the media
 - **Instagram:** reels, posts and carousels with mixed photos and videos.
 - **X/Twitter:** videos, GIFs, photos and multi-media tweets. fxtwitter/vxtwitter links work too.
 - **🎵 Audio** button under every video, which sends the sound as an MP3.
+- **🎞 GIF** button under videos up to 60 seconds (`GIF_MAX_SECONDS`). It sends a Telegram GIF: a silent MP4 that users can save to their GIF panel. H.264 videos are converted without re-encoding, so it's instant even on a tiny CPU.
 - A link that was already downloaded is sent again instantly, from Telegram's own copy of the file.
 - A queue with "N ahead" status, and lower quality when a video would go over the size limit.
 - It works in groups and forum topics, and replies to each link in its thread.

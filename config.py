@@ -49,3 +49,6 @@ WEBHOOK_URL = (os.getenv("WEBHOOK_URL", "").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or None
 # HTTP port for the webhook + /health endpoint (PaaS hosts set PORT).
 PORT = _int("PORT", 0)
+
+# "🎞 GIF" button: shown under videos up to this many seconds. 0 disables it.
+GIF_MAX_SECONDS = _int("GIF_MAX_SECONDS", 60)

@@ -8,6 +8,7 @@ import logging
 import shutil
 import signal
 import sys
+import tempfile
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -36,7 +37,8 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 import admin
 import config
 import db
-from downloader import DownloadFailed, cache_key, fetch, fetch_audio, find_urls, platform
+from downloader import (DownloadFailed, cache_key, fetch, fetch_audio, find_urls, make_gif,
+                        platform)
 from sender import Out, Target, outs_from_cache, send_all
 
 log = logging.getLogger("bot")
@@ -50,7 +52,8 @@ START = (
     "• <b>TikTok</b>: videos and photo slideshows\n"
     "• <b>Instagram</b>: reels, posts and carousels\n"
     "• <b>X / Twitter</b>: videos, GIFs and photos\n\n"
-    "Tap <b>🎵 Audio</b> under a video to get its sound as MP3.\n"
+    "Under each video: <b>🎵 Audio</b> gets the sound as MP3, "
+    "<b>🎞 GIF</b> turns short clips into a GIF.\n"
     "You can also add me to a group; I'll answer links posted there."
 )
 
@@ -69,12 +72,14 @@ ERRORS = {
     "nomedia": "🖼 I couldn't find any video or photo in that post.",
     "unsupported": "🔗 I don't recognize that link. Copy it with the app's <i>Share</i> button.",
     "too_large": "📦 That video is too big for Telegram (over {mb} MB), even in lower quality.",
+    "too_long": "🎞 GIFs work for clips up to {gif} seconds. This video is longer.",
     "error": "⚠️ Something went wrong downloading that. Please try again in a minute.",
 }
 
 
 def err_text(reason: str) -> str:
-    return ERRORS.get(reason, ERRORS["error"]).format(mb=config.MAX_FILE_MB)
+    return ERRORS.get(reason, ERRORS["error"]).format(mb=config.MAX_FILE_MB,
+                                                      gif=config.GIF_MAX_SECONDS)
 
 
 # ---- rate limiting & job slots -----------------------------------------
@@ -155,10 +160,17 @@ def make_caption(uploader: str | None, url: str) -> str:
     return cap
 
 
-async def audio_button(url: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🎵 Audio", callback_data=f"au:{await db.link_id(url)}"),
-    ]])
+def gif_possible(duration: int | None) -> bool:
+    """GIFs only make sense for short clips; unknown length gets checked on tap."""
+    return config.GIF_MAX_SECONDS > 0 and (duration is None or duration <= config.GIF_MAX_SECONDS)
+
+
+async def video_buttons(url: str, duration: int | None) -> InlineKeyboardMarkup:
+    lid = await db.link_id(url)
+    row = [InlineKeyboardButton(text="🎵 Audio", callback_data=f"au:{lid}")]
+    if gif_possible(duration):
+        row.append(InlineKeyboardButton(text="🎞 GIF", callback_data=f"gif:{lid}"))
+    return InlineKeyboardMarkup(inline_keyboard=[row])
 
 
 # ---- handlers ------------------------------------------------------------
@@ -215,7 +227,8 @@ async def handle_link(message: Message, bot: Bot, url: str) -> None:
     if hit:
         refs, caption = hit
         try:
-            markup = await audio_button(url) if [r["t"] for r in refs] == ["video"] else None
+            markup = (await video_buttons(url, refs[0].get("d"))
+                      if [r["t"] for r in refs] == ["video"] else None)
             await send_all(bot, target, outs_from_cache(refs), caption, markup)
             await db.log(uid, plat, "cached")
             return
@@ -249,7 +262,7 @@ async def handle_link(message: Message, bot: Bot, url: str) -> None:
             if result.skipped_large:
                 caption += f"\n\n⚠️ {result.skipped_large} item(s) skipped: over {config.MAX_FILE_MB} MB."
             single_video = len(outs) == 1 and outs[0].kind == "video"
-            markup = await audio_button(url) if single_video else None
+            markup = await video_buttons(url, outs[0].duration) if single_video else None
             try:
                 refs = await send_all(bot, target, outs, caption, markup)
             except TelegramForbiddenError:
@@ -269,39 +282,54 @@ async def handle_link(message: Message, bot: Bot, url: str) -> None:
             result.cleanup()
 
 
-@router.callback_query(F.data.startswith("au:"))
-async def on_audio(cb: CallbackQuery, bot: Bot) -> None:
+async def button_prelude(cb: CallbackQuery) -> tuple[str, Target] | None:
+    """Common checks for the buttons under a video: user, expiry, rate limit."""
     user = cb.from_user
     row = await db.touch_user(user.id, user.username, user.first_name)
     if row["banned"] or not cb.message:
         await cb.answer()
-        return
+        return None
     url = await db.link_url(int(cb.data.split(":", 1)[1]))
     if not url:
         await cb.answer("This button has expired. Send the link again.", show_alert=True)
-        return
+        return None
     wait = limiter.wait_time(user.id)
     if wait:
         await cb.answer(f"Slow down a little. Try again in {wait}s.", show_alert=True)
-        return
-
-    key = "audio:" + cache_key(url)
+        return None
     target = Target(cb.message.chat.id, cb.message.message_id,
                     cb.message.message_thread_id if cb.message.is_topic_message else None)
-    plat = platform(url)
+    return url, target
 
+
+async def send_cached_reply(cb: CallbackQuery, bot: Bot, target: Target, key: str,
+                            plat: str) -> bool:
     hit = await db.cache_get(key)
-    if hit:
-        await cb.answer()
-        refs, caption = hit
-        try:
-            await send_all(bot, target, outs_from_cache(refs), caption)
-            await db.log(user.id, plat, "cached")
-            return
-        except TelegramBadRequest:
-            await db.cache_drop(key)
-    else:
-        await cb.answer("🎵 Extracting audio…")
+    if not hit:
+        return False
+    await cb.answer()
+    refs, caption = hit
+    try:
+        await send_all(bot, target, outs_from_cache(refs), caption)
+        await db.log(cb.from_user.id, plat, "cached")
+        return True
+    except TelegramBadRequest:
+        await db.cache_drop(key)
+        return False
+
+
+@router.callback_query(F.data.startswith("au:"))
+async def on_audio(cb: CallbackQuery, bot: Bot) -> None:
+    pre = await button_prelude(cb)
+    if not pre:
+        return
+    url, target = pre
+    user = cb.from_user
+    key = "audio:" + cache_key(url)
+    plat = platform(url)
+    if await send_cached_reply(cb, bot, target, key, plat):
+        return
+    await cb.answer("🎵 Extracting audio…")
 
     result = None
     try:
@@ -329,6 +357,72 @@ async def on_audio(cb: CallbackQuery, bot: Bot) -> None:
     except Exception:
         log.exception("audio error for %s", url)
     finally:
+        if result:
+            result.cleanup()
+
+
+TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # getFile limit on the public Bot API
+
+
+@router.callback_query(F.data.startswith("gif:"))
+async def on_gif(cb: CallbackQuery, bot: Bot) -> None:
+    pre = await button_prelude(cb)
+    if not pre:
+        return
+    url, target = pre
+    user = cb.from_user
+    key = "gif:" + cache_key(url)
+    plat = platform(url)
+    video = cb.message.video
+    if video and video.duration and not gif_possible(video.duration):
+        await cb.answer(err_text("too_long"), show_alert=True)
+        return
+    if await send_cached_reply(cb, bot, target, key, plat):
+        return
+    await cb.answer("🎞 Making a GIF…")
+
+    config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.TemporaryDirectory(prefix="gif-", dir=config.DOWNLOAD_DIR)
+    workdir = Path(tmp.name)
+    result = None
+    try:
+        async with jobs.slot(user.id, None), ChatActionSender.upload_video(
+            chat_id=target.chat_id, bot=bot, message_thread_id=target.thread_id
+        ):
+            # Fastest source: the copy Telegram already has (the video under the button).
+            src: Path | None = None
+            if video and (config.BOT_API_URL or (video.file_size or 0) <= TG_DOWNLOAD_LIMIT):
+                try:
+                    src = workdir / "src.mp4"
+                    await bot.download(video.file_id, destination=src)
+                except Exception as e:
+                    log.info("telegram download failed (%s), refetching from source", e)
+                    src = None
+            try:
+                if src is None:
+                    result = await asyncio.to_thread(
+                        fetch, url, config.DOWNLOAD_DIR, config.COOKIES_FILE, config.MAX_FILE_BYTES)
+                    vids = [m for m in result.items if m.kind == "video"]
+                    if not vids:
+                        raise DownloadFailed("nomedia")
+                    src = vids[0].path
+                gif = await asyncio.to_thread(make_gif, src, workdir, config.GIF_MAX_SECONDS)
+            except DownloadFailed as e:
+                log.warning("gif failed %s: %s %s", url, e.reason, e.detail[:200])
+                await db.log(user.id, plat, "failed")
+                await bot.send_message(text=err_text(e.reason), **target.kw())
+                return
+            caption = cb.message.html_text if cb.message.caption else make_caption(None, url)
+            refs = await send_all(bot, target, [Out.from_media(gif)], caption)
+            if refs:
+                await db.cache_put(key, refs, caption)
+            await db.log(user.id, plat, "ok")
+    except TelegramForbiddenError:
+        await db.mark_blocked(user.id)
+    except Exception:
+        log.exception("gif error for %s", url)
+    finally:
+        tmp.cleanup()
         if result:
             result.cleanup()
 
