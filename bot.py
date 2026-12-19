@@ -43,7 +43,7 @@ import monetize
 import web_admin
 from downloader import (DownloadFailed, cache_key, fetch, fetch_audio, find_urls, make_gif,
                         platform)
-from sender import Out, Target, outs_from_cache, send_all
+from sender import Out, Target, outs_from_cache, retrying, send_all
 
 log = logging.getLogger("bot")
 router = Router(name="user")
@@ -178,6 +178,29 @@ async def video_buttons(url: str, duration: int | None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[row])
 
 
+async def offer_album_gifs(bot: Bot, target: Target, url: str, refs: list[dict]) -> None:
+    """Telegram albums can't have buttons: send them in a message after the album.
+
+    One button per short video, numbered by its position in the post."""
+    visual = [r for r in refs if r["t"] != "audio"]
+    if len(visual) < 2:
+        return
+    numbers = [n for n, r in enumerate(visual, 1) if r["t"] == "video" and gif_possible(r.get("d"))]
+    if not numbers:
+        return
+    lid = await db.link_id(url)
+    buttons = [InlineKeyboardButton(text=f"🎞 GIF {n}", callback_data=f"gif:{lid}:{n}") for n in numbers]
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    try:
+        await retrying(lambda: bot.send_message(
+            text="🎞 <b>Want a GIF?</b> Pick a video by its place in the post.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), **target.kw()))
+    except TelegramForbiddenError:
+        raise
+    except Exception:
+        log.exception("couldn't offer GIFs for %s", url)  # the media itself was delivered
+
+
 # ---- handlers ------------------------------------------------------------
 
 @router.message(CommandStart())
@@ -255,6 +278,7 @@ async def handle_link(message: Message, bot: Bot, url: str) -> bool:
             markup = (await video_buttons(url, refs[0].get("d"))
                       if [r["t"] for r in refs] == ["video"] else None)
             await send_all(bot, target, outs_from_cache(refs), caption, markup)
+            await offer_album_gifs(bot, target, url, refs)
             await db.log(uid, plat, "cached")
             return True
         except TelegramBadRequest as e:
@@ -302,6 +326,7 @@ async def handle_link(message: Message, bot: Bot, url: str) -> bool:
                 await db.cache_put(key, refs, caption)
             await db.log(uid, plat, "ok")
             await safe_delete(status)
+            await offer_album_gifs(bot, target, url, refs)
             return True
     finally:
         if result:
@@ -315,7 +340,7 @@ async def button_prelude(cb: CallbackQuery) -> tuple[str, Target] | None:
     if row["banned"] or not cb.message:
         await cb.answer()
         return None
-    url = await db.link_url(int(cb.data.split(":", 1)[1]))
+    url = await db.link_url(int(cb.data.split(":")[1]))
     if not url:
         await cb.answer("This button has expired. Send the link again.", show_alert=True)
         return None
@@ -400,6 +425,19 @@ async def on_gif(cb: CallbackQuery, bot: Bot) -> None:
     key = "gif:" + cache_key(url)
     plat = platform(url)
     video = cb.message.video
+    file_id = video.file_id if video else None
+    caption = cb.message.html_text if cb.message.caption else None
+    # "gif:<link>:<n>" is the n-th item of an album; "gif:<link>" the video under the button.
+    parts = cb.data.split(":")
+    number = int(parts[2]) if len(parts) > 2 else None
+    if number:
+        hit = await db.cache_get(cache_key(url))
+        if hit:
+            refs, caption = hit
+            visual = [r for r in refs if r["t"] != "audio"]
+            if number <= len(visual) and visual[number - 1]["t"] == "video":
+                file_id = visual[number - 1]["id"]
+        key += f":{number}"
     if video and video.duration and not gif_possible(video.duration):
         await cb.answer(err_text("too_long"), show_alert=True)
         return
@@ -415,12 +453,12 @@ async def on_gif(cb: CallbackQuery, bot: Bot) -> None:
         async with jobs.slot(user.id, None), ChatActionSender.upload_video(
             chat_id=target.chat_id, bot=bot, message_thread_id=target.thread_id
         ):
-            # Fastest source: the copy Telegram already has (the video under the button).
+            # Fastest source: the copy Telegram already has.
             src: Path | None = None
-            if video and (config.BOT_API_URL or (video.file_size or 0) <= TG_DOWNLOAD_LIMIT):
+            if file_id and (config.BOT_API_URL or not video or (video.file_size or 0) <= TG_DOWNLOAD_LIMIT):
                 try:
                     src = workdir / "src.mp4"
-                    await bot.download(video.file_id, destination=src)
+                    await bot.download(file_id, destination=src)
                 except Exception as e:
                     log.info("telegram download failed (%s), refetching from source", e)
                     src = None
@@ -429,7 +467,9 @@ async def on_gif(cb: CallbackQuery, bot: Bot) -> None:
                     result = await asyncio.to_thread(
                         fetch, url, config.DOWNLOAD_DIR, config.COOKIES_FILE, config.MAX_FILE_BYTES)
                     vids = [m for m in result.items if m.kind == "video"]
-                    if not vids:
+                    if number:
+                        vids = [m for m in result.items if m.kind != "audio"][number - 1:number]
+                    if not vids or vids[0].kind != "video":
                         raise DownloadFailed("nomedia")
                     src = vids[0].path
                 gif = await asyncio.to_thread(make_gif, src, workdir, config.GIF_MAX_SECONDS)
@@ -438,7 +478,7 @@ async def on_gif(cb: CallbackQuery, bot: Bot) -> None:
                 await db.log(user.id, plat, "failed", kind="gif", reason=e.reason)
                 await bot.send_message(text=err_text(e.reason), **target.kw())
                 return
-            caption = cb.message.html_text if cb.message.caption else make_caption(None, url)
+            caption = caption or make_caption(None, url)
             refs = await send_all(bot, target, [Out.from_media(gif)], caption)
             if refs:
                 await db.cache_put(key, refs, caption)
